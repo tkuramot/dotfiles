@@ -17,6 +17,8 @@
 !/profiles.nix
 !/modules/
 !/modules/**
+!/scripts/
+!/scripts/**
 !/.config/nix/
 !/.config/nix/**
 !/.config/plasma-workspace/

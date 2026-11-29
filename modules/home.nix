@@ -46,6 +46,7 @@ in {
     ".zshenv".source = link ".zshenv";
     ".gitconfig".source = link ".gitconfig";
     ".vimrc".source = link ".vimrc";
+    ".local/bin/simple-poller".source = link "scripts/simple-poller";
   };
 
   xdg.configFile = {

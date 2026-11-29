@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Periodically run handlers with their targets batched. A handler is a command
+# simple-poller-<handler> on PATH that reads one target per line on stdin and does
+# everything else itself (fetching, keeping state, notifying).
+set -euo pipefail
+
+targets=${XDG_STATE_HOME:-$HOME/.local/state}/simple-poller/targets # handler<TAB>arg
+mkdir -p "$(dirname "$targets")"
+touch "$targets"
+
+usage() {
+  cat >&2 <<'USAGE'
+usage: simple-poller add <handler> <arg>
+       simple-poller rm <handler> <arg>
+       simple-poller ls
+       simple-poller once
+       simple-poller run [interval-seconds]   (default: 60)
+USAGE
+  exit 1
+}
+
+# Replace the target list atomically so a running poller never reads it half-written.
+save() {
+  local tmp
+  tmp=$(mktemp "$targets.XXXXXX")
+  cat > "$tmp"
+  mv "$tmp" "$targets"
+}
+
+poll_once() {
+  local h
+  for h in $(cut -f1 "$targets" | sort -u); do
+    awk -F'\t' -v h="$h" '$1 == h { print $2 }' "$targets" \
+      | "simple-poller-$h" \
+      | while IFS= read -r line; do echo "$(date '+%F %T') $h: $line"; done \
+      || echo "simple-poller: handler $h failed" >&2
+  done
+}
+
+case ${1:-} in
+  add)
+    [[ $# -eq 3 ]] || usage
+    command -v "simple-poller-$2" >/dev/null || { echo "simple-poller: no command simple-poller-$2" >&2; exit 1; }
+    { cat "$targets"; printf '%s\t%s\n' "$2" "$3"; } | sort -u | save
+    ;;
+  rm)
+    [[ $# -eq 3 ]] || usage
+    awk -F'\t' -v h="$2" -v a="$3" '!($1 == h && $2 == a)' "$targets" | save
+    ;;
+  ls) cat "$targets" ;;
+  once) poll_once ;;
+  run)
+    while :; do
+      poll_once
+      sleep "${2:-60}"
+    done
+    ;;
+  *) usage ;;
+esac
