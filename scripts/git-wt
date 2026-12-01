@@ -1,38 +1,72 @@
 #!/usr/bin/env bash
-# Create git worktrees next to the main one, cloning (copy-on-write) the gitignored files
-# also matched by the main worktree's .worktreeinclude, as Claude Code does.
+# git worktree add that also copies (copy-on-write) the gitignored files matched by the main
+# worktree's .worktreeinclude, as Claude Code does, plus lookups by branch name.
 set -euo pipefail
 
 usage() {
-  cat >&2 <<'USAGE'
-usage: git wt add <branch> [start-point]   create a worktree and print its path
-       git wt rm <branch> [--force]        remove it
+  cat <<'USAGE'
+usage: git wt add [--no-copy] <path> <branch>
+       git wt add [--no-copy] -b <new-branch> <path> [<start-point>]
+       git wt path <branch>
+       git wt list
+       git wt rm [--force] <branch>
+
+add    Create a worktree at <path> and print its absolute path.
+       <branch> must exist locally or on a remote (then a local branch tracking it is created,
+       as with git switch). With -b, <new-branch> is created from <start-point> (default HEAD)
+       without an upstream, and must not exist yet. Fails if the branch already has a worktree.
+       The worktree gets the gitignored files matched by .worktreeinclude (unless --no-copy).
+path   Print the worktree of <branch>. Fails if there is none.
+list   Print "<branch><TAB><path>" for every worktree that has a branch checked out.
+rm     Remove the worktree of <branch> (git worktree remove). The branch is kept.
+
+To reuse a worktree when there is one:  wt=$(git wt path b 2>/dev/null || git wt add "$dir" b)
+
+Paths go to stdout and everything else to stderr.
+Exit status: 0 success, 1 failure, 2 usage error.
 USAGE
+}
+
+die() {
+  echo "git wt: $*" >&2
   exit 1
 }
 
-[[ ${1:-} =~ ^(add|rm)$ && ($# -eq 2 || $# -eq 3) ]] || usage
-main=$(git worktree list --porcelain | sed -n '1s/^worktree //p')
-path=${WT_ROOT:-$main.worktrees}/${2//\//-}
+usage_error() {
+  echo "git wt: $*" >&2
+  echo "see 'git wt --help'" >&2
+  exit 2
+}
 
-if [[ $1 == rm ]]; then
-  [[ $# -eq 2 || $3 == --force ]] || usage
-  exec git worktree remove ${3:+"$3"} "$path"
-fi
+main_worktree() {
+  git worktree list --porcelain | sed -n '1s/^worktree //p'
+}
 
-if [[ $# -eq 2 && -n $(git for-each-ref "refs/heads/$2" "refs/remotes/*/$2") ]]; then
-  git worktree add "$path" "$2" >&2
-else
-  git worktree add -b "$2" "$path" ${3:+"$3"} >&2
-fi
+list() {
+  git worktree list --porcelain | awk '
+    /^worktree / { path = substr($0, 10) }
+    /^branch refs\/heads\// { print substr($0, 19) "\t" path }'
+}
 
-if [[ $(uname) == Darwin ]]; then
-  cow_copy=(/bin/cp -c -a)
-else
-  cow_copy=(cp -a --reflink=auto)
-fi
+worktree_of() {
+  list | awk -F '\t' -v b="$1" '$1 == b { print $2; found = 1; exit } END { exit !found }'
+}
 
-if [[ -f $main/.worktreeinclude ]]; then
+remotes_with() {
+  local remote
+  for remote in $(git remote); do
+    if git show-ref --verify -q "refs/remotes/$remote/$1"; then echo "$remote"; fi
+  done
+}
+
+copy_included() {
+  local main=$1 path=$2 cow_copy
+  [[ -f $main/.worktreeinclude ]] || return 0
+  if [[ $(uname) == Darwin ]]; then
+    cow_copy="/bin/cp -c -a"
+  else
+    cow_copy="cp -a --reflink=auto"
+  fi
   # check-ignore exits 1 when nothing is ignored.
   # In reverse order a partly included directory comes right after its included entries; skip it.
   git -C "$main" ls-files -z --others --ignored --directory --exclude-from=.worktreeinclude \
@@ -42,9 +76,95 @@ if [[ -f $main/.worktreeinclude ]]; then
         [[ $entry == */ && ${copied:-} == "$entry"* ]] && continue
         # Copy into the parent so an existing directory is merged rather than nested.
         mkdir -p "$(dirname "$path/$entry")"
-        "${cow_copy[@]}" "$main/${entry%/}" "$(dirname "$path/$entry")/"
+        $cow_copy "$main/${entry%/}" "$(dirname "$path/$entry")/"
         echo "copied $entry" >&2
         copied=$entry
       done
-fi
-echo "$path"
+}
+
+cmd_add() {
+  local new= copy=1 args=() path branch existing remotes
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      -b) [[ $# -ge 2 ]] || usage_error "-b needs a branch"; new=$2; shift ;;
+      --no-copy) copy= ;;
+      --) shift; args+=("$@"); break ;;
+      -*) usage_error "unknown option $1" ;;
+      *) args+=("$1") ;;
+    esac
+    shift
+  done
+  if [[ -n $new ]]; then
+    [[ ${#args[@]} -eq 1 || ${#args[@]} -eq 2 ]] || usage_error "add -b takes <new-branch> <path> [<start-point>]"
+    branch=$new
+  else
+    [[ ${#args[@]} -eq 2 ]] || usage_error "add takes <path> <branch> (a start-point needs -b)"
+    branch=${args[1]}
+  fi
+  path=${args[0]}
+  git check-ref-format --branch "$branch" >/dev/null || exit 1
+  if existing=$(worktree_of "$branch"); then
+    die "$branch already has a worktree at $existing"
+  fi
+
+  if [[ -n $new ]]; then
+    ! git show-ref --verify -q "refs/heads/$branch" || die "$branch already exists; drop -b to use it"
+    # --no-track: a new branch must not take its start-point (e.g. origin/main) as upstream.
+    git worktree add --no-track -b "$branch" "$path" "${args[1]:-HEAD}" >&2 || exit 1
+  else
+    if ! git show-ref --verify -q "refs/heads/$branch"; then
+      remotes=$(remotes_with "$branch")
+      [[ -n $remotes ]] || die "no branch $branch locally or on a remote; use -b to create it"
+      [[ $remotes != *$'\n'* ]] || git config --get checkout.defaultRemote >/dev/null \
+        || die "$branch exists on several remotes ($(echo $remotes)); set checkout.defaultRemote" \
+          "or run git branch --track $branch <remote>/$branch first"
+    fi
+    git worktree add "$path" "$branch" >&2 || exit 1
+  fi
+
+  path=$(worktree_of "$branch")
+  [[ -z $copy ]] || copy_included "$(main_worktree)" "$path"
+  echo "$path"
+}
+
+cmd_path() {
+  local path
+  [[ $# -eq 1 && $1 != -* ]] || usage_error "path takes one <branch>"
+  path=$(worktree_of "$1") || die "no worktree for $1"
+  [[ -d $path ]] || die "the worktree of $1 is registered at $path but missing; see git worktree prune"
+  echo "$path"
+}
+
+cmd_list() {
+  [[ $# -eq 0 ]] || usage_error "list takes no arguments"
+  list
+}
+
+cmd_rm() {
+  local force= args=() path
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      -f | --force) force=1 ;;
+      --) shift; args+=("$@"); break ;;
+      -*) usage_error "unknown option $1" ;;
+      *) args+=("$1") ;;
+    esac
+    shift
+  done
+  [[ ${#args[@]} -eq 1 ]] || usage_error "rm takes one <branch>"
+  path=$(worktree_of "${args[0]}") || die "no worktree for ${args[0]}"
+  # The current directory may be the worktree being removed, so run from the main one.
+  git -C "$(main_worktree)" worktree remove ${force:+--force} "$path" >&2 || exit 1
+}
+
+case ${1:-} in
+  add | path | list | rm)
+    git rev-parse --git-dir >/dev/null || exit 1
+    cmd=$1
+    shift
+    "cmd_$cmd" "$@"
+    ;;
+  -h | --help | help) usage ;;
+  "") usage >&2; exit 2 ;;
+  *) usage_error "unknown command $1" ;;
+esac
