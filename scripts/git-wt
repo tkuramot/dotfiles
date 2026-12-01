@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Create git worktrees next to the main one, cloning (copy-on-write) the gitignored files
+# also matched by the main worktree's .worktreeinclude, as Claude Code does.
+set -euo pipefail
+
+usage() {
+  cat >&2 <<'USAGE'
+usage: git wt add <branch> [start-point]   create a worktree and print its path
+       git wt rm <branch> [--force]        remove it
+USAGE
+  exit 1
+}
+
+[[ ${1:-} =~ ^(add|rm)$ && ($# -eq 2 || $# -eq 3) ]] || usage
+main=$(git worktree list --porcelain | sed -n '1s/^worktree //p')
+path=${WT_ROOT:-$main.worktrees}/${2//\//-}
+
+if [[ $1 == rm ]]; then
+  [[ $# -eq 2 || $3 == --force ]] || usage
+  exec git worktree remove ${3:+"$3"} "$path"
+fi
+
+if [[ $# -eq 2 && -n $(git for-each-ref "refs/heads/$2" "refs/remotes/*/$2") ]]; then
+  git worktree add "$path" "$2" >&2
+else
+  git worktree add -b "$2" "$path" ${3:+"$3"} >&2
+fi
+
+if [[ $(uname) == Darwin ]]; then
+  cow_copy=(/bin/cp -c -a)
+else
+  cow_copy=(cp -a --reflink=auto)
+fi
+
+if [[ -f $main/.worktreeinclude ]]; then
+  # check-ignore exits 1 when nothing is ignored.
+  # In reverse order a partly included directory comes right after its included entries; skip it.
+  git -C "$main" ls-files -z --others --ignored --directory --exclude-from=.worktreeinclude \
+    | { git -C "$main" check-ignore -z --stdin || [[ $? -eq 1 ]]; } \
+    | LC_ALL=C sort -rz \
+    | while IFS= read -r -d '' entry; do
+        [[ $entry == */ && ${copied:-} == "$entry"* ]] && continue
+        # Copy into the parent so an existing directory is merged rather than nested.
+        mkdir -p "$(dirname "$path/$entry")"
+        "${cow_copy[@]}" "$main/${entry%/}" "$(dirname "$path/$entry")/"
+        echo "copied $entry" >&2
+        copied=$entry
+      done
+fi
+echo "$path"

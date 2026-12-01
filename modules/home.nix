@@ -47,6 +47,7 @@ in {
     ".gitconfig".source = link ".gitconfig";
     ".vimrc".source = link ".vimrc";
     ".local/bin/simple-poller".source = link "scripts/simple-poller";
+    ".local/bin/git-wt".source = link "scripts/git-wt";
   };
 
   xdg.configFile = {
