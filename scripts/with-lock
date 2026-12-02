@@ -1,0 +1,66 @@
+#!/usr/bin/env perl
+# A portable flock(1) substitute built on perl's flock, for systems without util-linux.
+use strict;
+use warnings;
+use Fcntl qw(:flock F_GETFD F_SETFD FD_CLOEXEC);
+use Getopt::Long qw(:config require_order bundling no_ignore_case);
+use Time::HiRes qw(alarm);
+
+my $TEMPFAIL = 75;
+
+sub usage {
+  print STDERR <<'USAGE';
+usage: with-lock [-s|-x] [-n|-w SECONDS] LOCKFILE COMMAND [ARG...]
+
+  -x, --exclusive   exclusive lock (default)
+  -s, --shared      shared lock
+  -n, --nonblock    fail at once if the lock is held
+  -w, --wait SECS   give up after SECS seconds
+
+The lock is held while COMMAND (and any child still holding the inherited
+descriptor) runs. To lock a whole script, re-exec it at the top:
+  [[ -n ${X_LOCKED:-} ]] || X_LOCKED=1 exec with-lock -n /tmp/x.lock "$0" "$@"
+
+Exits 75 if the lock could not be taken; otherwise COMMAND's status.
+USAGE
+  exit 2;
+}
+
+my ($shared, $nonblock, $wait) = (0, 0, undef);
+GetOptions(
+  's|shared'    => sub { $shared = 1 },
+  'x|exclusive' => sub { $shared = 0 },
+  'n|nonblock'  => \$nonblock,
+  'w|wait=f'    => \$wait,
+  'h|help'      => \&usage,
+) or usage();
+my $target = shift // usage();
+@ARGV or usage();
+
+open(my $fh, '>>', $target) or die "with-lock: $target: $!\n";
+
+my $op = $shared ? LOCK_SH : LOCK_EX;
+my $ok;
+if ($nonblock || (defined $wait && $wait <= 0)) {
+  $ok = flock($fh, $op | LOCK_NB);
+} elsif (defined $wait) {
+  $ok = eval {
+    local $SIG{ALRM} = sub { die "timeout\n" };
+    alarm $wait;
+    my $r = flock($fh, $op);
+    alarm 0;
+    $r;
+  };
+} else {
+  $ok = flock($fh, $op);
+}
+unless ($ok) {
+  print STDERR "with-lock: $target: lock is held\n";
+  exit $TEMPFAIL;
+}
+
+my $flags = fcntl($fh, F_GETFD, 0);
+fcntl($fh, F_SETFD, $flags & ~FD_CLOEXEC);
+{ no warnings 'exec'; exec { $ARGV[0] } @ARGV }
+print STDERR "with-lock: $ARGV[0]: $!\n";
+exit 127;

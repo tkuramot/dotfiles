@@ -48,6 +48,7 @@ in {
     ".vimrc".source = link ".vimrc";
     ".local/bin/simple-poller".source = link "scripts/simple-poller";
     ".local/bin/git-wt".source = link "scripts/git-wt";
+    ".local/bin/with-lock".source = link "scripts/with-lock";
   };
 
   xdg.configFile = {
