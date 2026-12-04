@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+# Minimal process manager for local development. Services come from a standard
+# Procfile ("name: command") and can be grouped in .pm/groups ("group: name...").
+# Each service runs in its own process group and is restarted whenever it exits.
+# Runtime state lives in .pm/state/ and is safe to delete when nothing is running.
+set -euo pipefail
+
+procfile=${PM_FILE:-Procfile}
+groupfile=.pm/groups
+pids=.pm/state/pids
+logs=.pm/state/logs
+name_re='^[A-Za-z0-9_-]+$'
+
+usage() {
+  cat >&2 <<'USAGE'
+usage: pm up   [group|name...]
+       pm down [group|name...]
+       pm ps   [group|name...]
+       pm logs [group|name...]
+USAGE
+  exit 1
+}
+
+die() {
+  echo "pm: $*" >&2
+  exit 1
+}
+
+# True if word $1 is in the space-separated list $2.
+in_list() {
+  [[ " $2 " == *" $1 "* ]]
+}
+
+# Read the "key: value" lines of a Procfile-style file into `keys` and `values`.
+parse() {
+  local line key value
+  keys=() values=()
+  while IFS= read -r line; do
+    key=${line%%:*}
+    value=${line#*:}
+    [[ $line == *:* && $key =~ $name_re ]] || die "$1: invalid line: $line"
+    if in_list "$key" "${keys[*]-}"; then die "$1: duplicate name: $key"; fi
+    keys+=("$key")
+    values+=("${value#"${value%%[![:space:]]*}"}")
+  done < <(grep -vE '^[[:space:]]*(#|$)' "$1")
+}
+
+names=() cmds=() group_names=() group_members=()
+
+load() {
+  local i m
+  [[ -f $procfile ]] || die "$procfile not found"
+  parse "$procfile"
+  (( ${#keys[@]} )) || die "no services in $procfile"
+  names=("${keys[@]}")
+  cmds=("${values[@]}")
+
+  [[ -f $groupfile ]] || return 0
+  parse "$groupfile"
+  (( ${#keys[@]} )) || return 0
+  for i in "${!keys[@]}"; do
+    if in_list "${keys[i]}" "${names[*]}"; then die "$groupfile: ${keys[i]} is also a service"; fi
+    for m in ${values[i]}; do
+      in_list "$m" "${names[*]}" || die "$groupfile: unknown service in ${keys[i]}: $m"
+    done
+  done
+  group_names=("${keys[@]}")
+  group_members=("${values[@]}")
+}
+
+# Print the services a target stands for: itself, or the members of a group.
+expand() {
+  local i
+  if in_list "$1" "${names[*]}"; then
+    echo "$1"
+    return
+  fi
+  for i in "${!group_names[@]}"; do
+    if [[ ${group_names[i]} == "$1" ]]; then
+      echo "${group_members[i]}"
+      return
+    fi
+  done
+  return 1
+}
+
+# Fill `selected` with the indices of the services the targets stand for
+# (all services when there are no targets).
+select_services() {
+  local t i m want=
+  for t; do
+    m=$(expand "$t") || die "unknown group or service: $t"
+    want+=" $m"
+  done
+  selected=()
+  for i in "${!names[@]}"; do
+    if (( $# == 0 )) || in_list "${names[i]}" "$want"; then selected+=("$i"); fi
+  done
+  (( ${#selected[@]} )) || die "no services selected"
+}
+
+groups_of() {
+  local i out=
+  for i in "${!group_names[@]}"; do
+    if in_list "$1" "${group_members[i]}"; then out+=${out:+,}${group_names[i]}; fi
+  done
+  echo "${out:--}"
+}
+
+running() {
+  [[ -f $pids/$1.pid ]] && kill -0 "$(<"$pids/$1.pid")" 2>/dev/null
+}
+
+supervise() {
+  local cmd=$1 name=$2 n=0 status
+  while :; do
+    status=0
+    bash -c "$cmd" || status=$?
+    echo "[$(date '+%F %T')] exited $status, restarting"
+    echo $((++n)) >"$pids/$name.restarts"
+    sleep 1
+  done
+}
+
+cmd_up() {
+  local i name
+  mkdir -p "$pids" "$logs"
+  set -m # give each background job its own process group
+  for i in "${selected[@]}"; do
+    name=${names[i]}
+    if running "$name"; then
+      echo "$name: already running"
+      continue
+    fi
+    echo 0 >"$pids/$name.restarts"
+    supervise "${cmds[i]}" "$name" </dev/null >>"$logs/$name.log" 2>&1 &
+    echo $! >"$pids/$name.pid"
+    echo "$name: started"
+  done
+}
+
+cmd_down() {
+  local i name
+  for i in "${selected[@]}"; do
+    name=${names[i]}
+    if running "$name"; then
+      kill -- "-$(<"$pids/$name.pid")"
+      echo "$name: stopped"
+    fi
+    rm -f "$pids/$name.pid" "$pids/$name.restarts"
+  done
+}
+
+cmd_ps() {
+  local i name group pg uptime cpu mem ports
+  {
+    echo "NAME GROUPS STATUS PGID UPTIME RST CPU MEM PORTS"
+    for i in "${selected[@]}"; do
+      name=${names[i]}
+      group=$(groups_of "$name")
+      if ! running "$name"; then
+        echo "$name $group stopped - - - - - -"
+        continue
+      fi
+      pg=$(<"$pids/$name.pid")
+      uptime=$(ps -o etime= -p "$pg" | tr -d ' ' || true)
+      # rss is missing (not zero) when ps lacks the entitlement to read it
+      read -r cpu mem < <(ps -A -o pgid=,%cpu=,rss= 2>/dev/null |
+        awk -v g="$pg" '$1 == g { c += $2; if (NF > 2) { m += $3; ok = 1 } }
+          END { printf "%.1f %s\n", c, ok ? int(m / 1024) "M" : "-" }')
+      ports=$(lsof -nP -a -g "$pg" -iTCP -sTCP:LISTEN -Fn 2>/dev/null |
+        sed -n 's/^n.*://p' | sort -un | paste -sd, - || true)
+      echo "$name $group running $pg ${uptime:--} $(<"$pids/$name.restarts") $cpu $mem ${ports:--}"
+    done
+  } | column -t
+}
+
+cmd_logs() {
+  local i files=()
+  for i in "${selected[@]}"; do
+    if [[ -f $logs/${names[i]}.log ]]; then files+=("$logs/${names[i]}.log"); fi
+  done
+  (( ${#files[@]} )) || die "no logs yet"
+  exec tail -f "${files[@]}"
+}
+
+[[ $# -gt 0 ]] || usage
+cmd=$1
+shift
+case $cmd in
+  up | down | ps | logs) ;;
+  *) usage ;;
+esac
+load
+select_services "$@"
+"cmd_$cmd"
