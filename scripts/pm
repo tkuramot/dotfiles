@@ -4,12 +4,13 @@
 # Each service runs in its own process group and is restarted whenever it exits.
 # Runtime state lives in .pm/state/ and is safe to delete when nothing is running.
 set -euo pipefail
+set -f # group members are word-split unquoted and must not glob
 
 procfile=${PM_FILE:-Procfile}
 groupfile=.pm/groups
 pids=.pm/state/pids
 logs=.pm/state/logs
-name_re='^[A-Za-z0-9_-]+$'
+line_re='^([A-Za-z0-9_-]+):[[:space:]]*([^[:space:]].*)$'
 
 usage() {
   cat >&2 <<'USAGE'
@@ -17,6 +18,8 @@ usage: pm up   [group|name...]
        pm down [group|name...]
        pm ps   [group|name...]
        pm logs [group|name...]
+
+Reads ./Procfile (or $PM_FILE) and ./.pm/groups; state goes to ./.pm/state.
 USAGE
   exit 1
 }
@@ -31,17 +34,17 @@ in_list() {
   [[ " $2 " == *" $1 "* ]]
 }
 
-# Read the "key: value" lines of a Procfile-style file into `keys` and `values`.
+# Read the "key: value" lines of a Procfile-style file into the globals `keys`
+# and `values`.
 parse() {
-  local line key value
+  local line
   keys=() values=()
   while IFS= read -r line; do
-    key=${line%%:*}
-    value=${line#*:}
-    [[ $line == *:* && $key =~ $name_re ]] || die "$1: invalid line: $line"
-    if in_list "$key" "${keys[*]-}"; then die "$1: duplicate name: $key"; fi
-    keys+=("$key")
-    values+=("${value#"${value%%[![:space:]]*}"}")
+    line=${line%$'\r'}
+    [[ $line =~ $line_re ]] || die "$1: invalid line: $line"
+    if in_list "${BASH_REMATCH[1]}" "${keys[*]-}"; then die "$1: duplicate name: ${BASH_REMATCH[1]}"; fi
+    keys+=("${BASH_REMATCH[1]}")
+    values+=("${BASH_REMATCH[2]}")
   done < <(grep -vE '^[[:space:]]*(#|$)' "$1")
 }
 
@@ -84,8 +87,8 @@ expand() {
   return 1
 }
 
-# Fill `selected` with the indices of the services the targets stand for
-# (all services when there are no targets).
+# Fill the global `selected` with the indices of the services the targets stand
+# for (all services when there are no targets).
 select_services() {
   local t i m want=
   for t; do
@@ -96,7 +99,6 @@ select_services() {
   for i in "${!names[@]}"; do
     if (( $# == 0 )) || in_list "${names[i]}" "$want"; then selected+=("$i"); fi
   done
-  (( ${#selected[@]} )) || die "no services selected"
 }
 
 groups_of() {
@@ -107,44 +109,72 @@ groups_of() {
   echo "${out:--}"
 }
 
+# Start time of a process, to tell it apart from a later one with the same pid.
+started_at() {
+  local s
+  s=$(ps -o lstart= -p "$1" 2>/dev/null) || return 1
+  echo "${s%"${s##*[![:space:]]}"}"
+}
+
+# Print the process group of a running service. The pid file holds the
+# supervisor's pid (= pgid) and start time, so a reused pid is not mistaken for
+# it; once the supervisor is gone, the group is ours as long as any member lives.
 running() {
-  [[ -f $pids/$1.pid ]] && kill -0 "$(<"$pids/$1.pid")" 2>/dev/null
+  local pg since
+  [[ -f $pids/$1.pid ]] || return 1
+  read -r pg since <"$pids/$1.pid"
+  if kill -0 "$pg" 2>/dev/null; then
+    [[ $(started_at "$pg") == "$since" ]] || return 1
+  else
+    kill -0 -- "-$pg" 2>/dev/null || return 1
+  fi
+  echo "$pg"
 }
 
 supervise() {
   local cmd=$1 name=$2 n=0 status
+  exec 3>&2
   while :; do
     status=0
-    bash -c "$cmd" || status=$?
+    # keep bash's own "Terminated" report out of the log; the exit status says it
+    { bash -c "$cmd" 2>&3 || status=$?; } 2>/dev/null
     echo "[$(date '+%F %T')] exited $status, restarting"
     echo $((++n)) >"$pids/$name.restarts"
     sleep 1
   done
 }
 
+# Stop a process group, escalating to SIGKILL if it is still alive after 5s.
+stop() {
+  local pg=$1 tries=10
+  kill -- "-$pg" 2>/dev/null || true
+  while (( tries-- )) && kill -0 -- "-$pg" 2>/dev/null; do sleep 0.5; done
+  kill -KILL -- "-$pg" 2>/dev/null || true
+}
+
 cmd_up() {
-  local i name
+  local i name pg
   mkdir -p "$pids" "$logs"
   set -m # give each background job its own process group
   for i in "${selected[@]}"; do
     name=${names[i]}
-    if running "$name"; then
+    if pg=$(running "$name"); then
       echo "$name: already running"
       continue
     fi
     echo 0 >"$pids/$name.restarts"
     supervise "${cmds[i]}" "$name" </dev/null >>"$logs/$name.log" 2>&1 &
-    echo $! >"$pids/$name.pid"
+    echo "$! $(started_at $!)" >"$pids/$name.pid"
     echo "$name: started"
   done
 }
 
 cmd_down() {
-  local i name
+  local i name pg
   for i in "${selected[@]}"; do
     name=${names[i]}
-    if running "$name"; then
-      kill -- "-$(<"$pids/$name.pid")"
+    if pg=$(running "$name"); then
+      stop "$pg"
       echo "$name: stopped"
     fi
     rm -f "$pids/$name.pid" "$pids/$name.restarts"
@@ -152,25 +182,26 @@ cmd_down() {
 }
 
 cmd_ps() {
-  local i name group pg uptime cpu mem ports
+  local i name group pg age rst cpu mem ports
   {
     echo "NAME GROUPS STATUS PGID UPTIME RST CPU MEM PORTS"
     for i in "${selected[@]}"; do
       name=${names[i]}
       group=$(groups_of "$name")
-      if ! running "$name"; then
+      if ! pg=$(running "$name"); then
         echo "$name $group stopped - - - - - -"
         continue
       fi
-      pg=$(<"$pids/$name.pid")
-      uptime=$(ps -o etime= -p "$pg" | tr -d ' ' || true)
+      # time since pm up, not since the last restart
+      age=$(ps -o etime= -p "$pg" 2>/dev/null | tr -d ' ' || true)
+      rst=$(cat "$pids/$name.restarts" 2>/dev/null || true)
       # rss is missing (not zero) when ps lacks the entitlement to read it
       read -r cpu mem < <(ps -A -o pgid=,%cpu=,rss= 2>/dev/null |
         awk -v g="$pg" '$1 == g { c += $2; if (NF > 2) { m += $3; ok = 1 } }
           END { printf "%.1f %s\n", c, ok ? int(m / 1024) "M" : "-" }')
       ports=$(lsof -nP -a -g "$pg" -iTCP -sTCP:LISTEN -Fn 2>/dev/null |
         sed -n 's/^n.*://p' | sort -un | paste -sd, - || true)
-      echo "$name $group running $pg ${uptime:--} $(<"$pids/$name.restarts") $cpu $mem ${ports:--}"
+      echo "$name $group running $pg ${age:--} ${rst:--} $cpu $mem ${ports:--}"
     done
   } | column -t
 }
