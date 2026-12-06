@@ -1,42 +1,27 @@
 # dotfiles
 
-## Setup (macOS)
+Nix Flakes + Home Manager + nix-darwin dotfiles for macOS (Apple Silicon) and ParrotOS (ARM). Nix installs packages and symlinks the config files in this repository into `$HOME`.
+
+New machine: [docs/bootstrap.md](docs/bootstrap.md)
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `.config/`, `.zshenv`, `.gitconfig`, `.vimrc` | Config files, symlinked into `$HOME` |
+| `modules/home.nix` | Packages and the symlink table (Home Manager) |
+| `modules/darwin.nix` | macOS defaults and Homebrew casks (nix-darwin) |
+| `modules/plasma.nix` | KDE Plasma settings (ParrotOS) |
+| `scripts/` | Personal commands, linked into `~/.local/bin` |
+| `profiles.nix` | Profiles: `macos`, `parrot` |
+
+## Usage
+
+Edits to config files take effect immediately. Rebuild only when adding a package or a link, or when changing system settings:
 
 ```bash
-# Dependencies
-xcode-select --install
-
-# Homebrew (nix-darwin does not install it)
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-
-# Nix (restart the shell afterwards)
-curl --proto '=https' --tlsv1.2 -L https://nixos.org/nix/install | sh
-
-# dotfiles
-git clone https://github.com/tkuramot/dotfiles ~/dotfiles && cd ~/dotfiles
-
-# Home Manager (first run only; use `make home-switch` afterwards)
-NIX_CONFIG='experimental-features = nix-command flakes' nix run home-manager/master -- switch --flake .#macos -b backup
-
-# nix-darwin (first run only; use `make darwin-switch` afterwards)
-sudo nix --extra-experimental-features 'nix-command flakes' run nix-darwin/master#darwin-rebuild -- switch --flake .#macos
+make home-switch     # packages and symlinks (Home Manager)
+make darwin-switch   # macOS defaults and casks (nix-darwin, sudo)
 ```
 
-## Setup (ParrotOS)
-
-```bash
-# Dependencies
-sudo apt install -y git curl zsh
-
-# Nix, multi-user (restart the shell afterwards)
-curl --proto '=https' --tlsv1.2 -L https://nixos.org/nix/install | sh -s -- --daemon
-
-# dotfiles
-git clone https://github.com/tkuramot/dotfiles ~/dotfiles && cd ~/dotfiles
-
-# Home Manager (first run only; use `make home-switch` afterwards)
-NIX_CONFIG='experimental-features = nix-command flakes' nix run home-manager/master -- switch --flake .#parrot -b backup
-
-# Login shell (log out and back in afterwards)
-chsh -s "$(which zsh)"
-```
+Design rules and how to add a tool: [CLAUDE.md](CLAUDE.md)

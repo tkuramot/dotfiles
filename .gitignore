@@ -39,6 +39,8 @@
 .config/zsh/.zshrc.local
 !/Makefile
 !/README.md
+!/docs/
+!/docs/**
 !/CLAUDE.md
 /.config/nvim/lazy-lock.json
 /.config/nvim/init.local.lua
