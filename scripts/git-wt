@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # git worktree add that also copies (copy-on-write) the gitignored files matched by the main
 # worktree's .worktreeinclude, as Claude Code does, plus lookups by branch name.
+# Personal patterns go in $GIT_COMMON_DIR/info/worktreeinclude (this repository) or
+# ~/.config/git/worktreeinclude (every repository), as with info/exclude and core.excludesFile.
 set -euo pipefail
 
 usage() {
@@ -15,7 +17,8 @@ add    Create a worktree at <path> and print its absolute path.
        <branch> must exist locally or on a remote (then a local branch tracking it is created,
        as with git switch). With -b, <new-branch> is created from <start-point> (default HEAD)
        without an upstream, and must not exist yet. Fails if the branch already has a worktree.
-       The worktree gets the gitignored files matched by .worktreeinclude (unless --no-copy).
+       The worktree gets the gitignored files matched by .worktreeinclude, .git/info/worktreeinclude
+       or ~/.config/git/worktreeinclude (unless --no-copy).
 path   Print the worktree of <branch>. Fails if there is none.
 list   Print "<branch><TAB><path>" for every worktree that has a branch checked out.
 rm     Remove the worktree of <branch> (git worktree remove). The branch is kept.
@@ -60,8 +63,13 @@ remotes_with() {
 }
 
 copy_included() {
-  local main=$1 path=$2 cow_copy
-  [[ -f $main/.worktreeinclude ]] || return 0
+  local main=$1 path=$2 cow_copy file excludes=()
+  for file in "$main/.worktreeinclude" \
+    "$(git -C "$main" rev-parse --path-format=absolute --git-common-dir)/info/worktreeinclude" \
+    "${XDG_CONFIG_HOME:-$HOME/.config}/git/worktreeinclude"; do
+    [[ -f $file ]] && excludes+=("--exclude-from=$file")
+  done
+  [[ ${#excludes[@]} -gt 0 ]] || return 0
   if [[ $(uname) == Darwin ]]; then
     cow_copy="/bin/cp -c -a"
   else
@@ -69,7 +77,7 @@ copy_included() {
   fi
   # check-ignore exits 1 when nothing is ignored.
   # In reverse order a partly included directory comes right after its included entries; skip it.
-  git -C "$main" ls-files -z --others --ignored --directory --exclude-from=.worktreeinclude \
+  git -C "$main" ls-files -z --others --ignored --directory "${excludes[@]}" \
     | { git -C "$main" check-ignore -z --stdin || [[ $? -eq 1 ]]; } \
     | LC_ALL=C sort -rz \
     | while IFS= read -r -d '' entry; do
